@@ -289,3 +289,273 @@ def convert_to_openpose(xy, confidence):
         )
 
     return points, scores
+
+# Draw the pose image that ControlNet uses as input.
+def draw_openpose(xy, confidence):
+
+    points, scores = convert_to_openpose(
+        xy,
+        confidence
+    )
+
+    canvas = np.zeros(
+        (SIZE, SIZE, 3),
+        dtype=np.uint8
+    )
+
+    valid = (
+        (scores >= 0.35)
+        & np.isfinite(points).all(axis=1)
+    )
+
+    for idx, (a, b) in enumerate(OPENPOSE_PAIRS):
+
+        if not valid[a] or not valid[b]:
+            continue
+
+        p1 = tuple(
+            np.rint(points[a]).astype(int)
+        )
+
+        p2 = tuple(
+            np.rint(points[b]).astype(int)
+        )
+
+        # OpenCV uses BGR, but the palette is in RGB.
+        rgb = OPENPOSE_COLORS[idx]
+        bgr = rgb[::-1]
+
+        cv2.line(
+            canvas,
+            p1,
+            p2,
+            bgr,
+            4,
+            cv2.LINE_AA
+        )
+
+    for i, point in enumerate(points):
+
+        if not valid[i]:
+            continue
+
+        p = tuple(
+            np.rint(point).astype(int)
+        )
+
+        cv2.circle(
+            canvas,
+            p,
+            3,
+            (255, 255, 255),
+            -1,
+            cv2.LINE_AA
+        )
+
+    return canvas
+
+# Generate images on a worker thread so webcam capture can continue.
+def diffusion_worker():
+
+    generation_count = 0
+
+    while not stop_event.is_set():
+
+        try:
+            skeleton = pose_queue.get(
+                timeout=0.2
+            )
+        except queue.Empty:
+            continue
+
+        try:
+            start = time.perf_counter()
+
+            control_image = Image.fromarray(
+                cv2.cvtColor(
+                    skeleton,
+                    cv2.COLOR_BGR2RGB
+                )
+            )
+
+            if GENERATION_SIZE != SIZE:
+                control_image = control_image.resize(
+                    (GENERATION_SIZE, GENERATION_SIZE)
+                )
+
+            generator = torch.Generator(
+                device="cpu"
+            ).manual_seed(SEED)
+
+            kwargs = {
+                "prompt": PROMPT,
+                "negative_prompt": NEGATIVE_PROMPT,
+                "image": control_image,
+                "num_inference_steps": 4,
+                "guidance_scale": 1.0,
+                "controlnet_conditioning_scale": 1.0,
+                "generator": generator
+            }
+
+            if USE_REFERENCE_IMAGE:
+                kwargs["ip_adapter_image"] = reference_image
+
+            with torch.inference_mode():
+                result = pipe(**kwargs)
+
+            ai_image = np.asarray(
+                result.images[0]
+            ).copy()
+
+            put_latest(
+                output_queue,
+                ai_image
+            )
+
+            generation_count += 1
+
+            elapsed = time.perf_counter() - start
+
+            print(
+                f"Generation {generation_count}: "
+                f"{elapsed:.2f}s "
+                f"({1 / elapsed:.2f} generated FPS)"
+            )
+
+        except Exception:
+            print("Generation failed:")
+            traceback.print_exc()
+            stop_event.set()
+            break
+
+# Open the webcam.
+cap = cv2.VideoCapture(
+    CAMERA_INDEX,
+    cv2.CAP_DSHOW
+)
+
+if not cap.isOpened():
+    cap.release()
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+
+if not cap.isOpened():
+    stop_event.set()
+    raise RuntimeError("Cannot open webcam.")
+
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+worker = threading.Thread(
+    target=diffusion_worker,
+    daemon=True
+)
+worker.start()
+
+print("Webcam running. Press Q to quit.")
+
+frames = 0
+fps_start = time.perf_counter()
+
+try:
+    while not stop_event.is_set():
+
+        ret, frame = cap.read()
+
+        if not ret:
+            print("Webcam frame unavailable.")
+            break
+
+        # Mirror the frame like a webcam preview.
+        frame = cv2.flip(frame, 1)
+        frame = letterbox(frame, SIZE)
+
+        results = yolo.predict(
+            frame,
+            device="cpu",
+            imgsz=SIZE,
+            verbose=False
+        )
+
+        keypoints = results[0].keypoints
+
+        if (
+            keypoints is not None
+            and keypoints.xy is not None
+            and len(keypoints.xy) > 0
+        ):
+
+            xy = keypoints.xy[0].cpu().numpy()
+
+            if keypoints.conf is not None:
+                confidence = (
+                    keypoints.conf[0]
+                    .cpu()
+                    .numpy()
+                )
+            else:
+                confidence = np.ones(
+                    len(xy),
+                    dtype=np.float32
+                )
+
+            skeleton = draw_openpose(
+                xy,
+                confidence
+            )
+
+            put_latest(
+                pose_queue,
+                skeleton
+            )
+
+            cv2.imshow(
+                "Live Pose",
+                skeleton
+            )
+
+        else:
+            cv2.imshow(
+                "Live Pose",
+                np.zeros(
+                    (SIZE, SIZE, 3),
+                    dtype=np.uint8
+                )
+            )
+
+        try:
+            while True:
+                ai_image = output_queue.get_nowait()
+
+                cv2.imshow(
+                    "AI Vtuber",
+                    cv2.cvtColor(
+                        ai_image,
+                        cv2.COLOR_RGB2BGR
+                    )
+                )
+
+        except queue.Empty:
+            pass
+
+        # Log webcam FPS every five seconds.
+        frames += 1
+        now = time.perf_counter()
+
+        if now - fps_start >= 5:
+            webcam_fps = frames / (now - fps_start)
+            print(f"Pose detection FPS: {webcam_fps:.2f}")
+
+            frames = 0
+            fps_start = now
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+finally:
+    stop_event.set()
+    cap.release()
+    cv2.destroyAllWindows()
+    worker.join(timeout=2)
+
+    print("Program stopped.")
