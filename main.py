@@ -17,6 +17,7 @@ from diffusers import (
 
 SIZE = 512
 CAMERA_INDEX = 0
+# Keeping the seed fixed makes prompt and setting changes easier to compare.
 SEED = 12345
 
 # 384 uses less VRAM 512 gives a larger result.
@@ -129,6 +130,7 @@ yolo = YOLO("yolov8n-pose.pt")
 print("Models loaded.")
 
 # Keep only the latest frame in each queue.
+# Generation is slower than pose detection, so processing old frames would add lag.
 pose_queue = queue.Queue(maxsize=1)
 output_queue = queue.Queue(maxsize=1)
 
@@ -151,6 +153,7 @@ def put_latest(q, item):
 
 
 # Adds padding instead of stretching or squashing the frame.
+# Stretching the webcam image would distort the pose ControlNet sees.
 def letterbox(image, size=512):
 
     h, w = image.shape[:2]
@@ -304,6 +307,7 @@ def draw_openpose(xy, confidence):
     )
 
     valid = (
+        # Skip weak detections to avoid drawing limbs from unreliable points.
         (scores >= 0.35)
         & np.isfinite(points).all(axis=1)
     )
@@ -401,6 +405,7 @@ def diffusion_worker():
                 kwargs["ip_adapter_image"] = reference_image
 
             with torch.inference_mode():
+                # Gradients are unnecessary for generation and would use extra memory.
                 result = pipe(**kwargs)
 
             ai_image = np.asarray(
@@ -425,6 +430,7 @@ def diffusion_worker():
         except Exception:
             print("Generation failed:")
             traceback.print_exc()
+            # Stop the webcam loop too; there is no worker left to generate images.
             stop_event.set()
             break
 
@@ -444,6 +450,7 @@ if not cap.isOpened():
 
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+# Avoid showing frames that have been waiting in the camera buffer.
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
 worker = threading.Thread(
@@ -472,6 +479,7 @@ try:
 
         results = yolo.predict(
             frame,
+            # Leave the GPU available for image generation.
             device="cpu",
             imgsz=SIZE,
             verbose=False
