@@ -1,11 +1,20 @@
-torch
-torchvision
-torchaudio
-diffusers
-transformers
-accelerate
-peft
-ultralytics
-opencv-python
-pillow
-simple code to install the required packages using pip: python -m pip install --upgrade pip; if ($?) { python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126 }; if ($?) { python -m pip install --upgrade opencv-python numpy Pillow ultralytics diffusers transformers accelerate safetensors peft huggingface-hub }
+# PyTorch with CUDA 12.8
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+
+# Diffusion pipeline
+diffusers==0.35.2
+transformers==4.56.0
+accelerate==1.10.1
+safetensors==0.6.2
+peft==0.17.1
+huggingface-hub==0.34.4
+
+# Pose detection
+ultralytics==8.3.200
+
+# Image and video processing
+opencv-python==4.11.0.86
+numpy==1.26.4
+pillow==10.2.0

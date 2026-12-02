@@ -1,143 +1,78 @@
+import gc
+import math
+import queue
+import threading
+import time
+import traceback
+
 import cv2
 import numpy as np
 import torch
-import threading
-import queue
-import traceback
-import time
-import os
-
-from PIL import Image
-from ultralytics import YOLO
 from diffusers import (
-    StableDiffusionControlNetPipeline,
-    ControlNetModel,
-    LCMScheduler
+    StableDiffusionAdapterPipeline,
+    AutoencoderTiny,
+    StableDiffusionPipeline,
+    T2IAdapter,
+    TCDScheduler,
 )
+from ultralytics import YOLO
 
-SIZE = 512
+# Settings
+
+SIZE = 384
+POSE_SIZE = 512
+YOLO_SIZE = 416
+
+STEPS = 1
+GUIDANCE = 0.0
+
 CAMERA_INDEX = 0
-# Keeping the seed fixed makes prompt and setting changes easier to compare.
 SEED = 12345
 
-# 384 uses less VRAM 512 gives a larger result.
-GENERATION_SIZE = 512
-
-# Keep model weights in RAM and move them to the GPU as needed.
-USE_CPU_OFFLOAD = True
-
-# Optional reference image for a consistent character.
-USE_REFERENCE_IMAGE = False
-REFERENCE_IMAGE_PATH = "character.png"
-
-PROMPT = (
-    "anime illustration, solo, one young adult man, "
-    "full body, short hair, blue hoodie, blue jeans, "
-    "consistent character design, clean anime line art, "
-    "simple white background, detailed face"
-)
-
-NEGATIVE_PROMPT = (
-    "female, girl, woman, multiple people, duplicate limbs, extra fingers, "
-    "deformed anatomy, blurry, low quality, "
-    "complex background, cropped body"
-)
-
-# CUDA is required for model loading.
-if not torch.cuda.is_available():
-    raise RuntimeError(
-        "CUDA unavailable. Install CUDA-enabled PyTorch."
-    )
+CONFIDENCE = 0.25
+SMOOTHING = 0.65
+MOVEMENT_THRESHOLD = 2.5
+ADAPTER_STRENGTH = 1.0
 
 DEVICE = "cuda"
 DTYPE = torch.float16
 
-properties = torch.cuda.get_device_properties(0)
-vram_gb = properties.total_memory / (1024 ** 3)
+BASE_MODEL = "KBlueLeaf/kohaku-v2.1"
+POSE_ADAPTER = "TencentARC/t2iadapter_openpose_sd14v1"
+TINY_VAE = "madebyollin/taesd"
 
-print("=" * 50)
-print("GPU:", torch.cuda.get_device_name(0))
-print(f"VRAM: {vram_gb:.2f} GB")
-print("=" * 50)
+HYPER_MODEL = "ByteDance/Hyper-SD"
+HYPER_WEIGHT = "Hyper-SD15-1step-lora.safetensors"
 
-print("Loading ControlNet...")
+# Character details
 
-controlnet = ControlNetModel.from_pretrained(
-    "lllyasviel/control_v11p_sd15_openpose",
-    torch_dtype=DTYPE
+CHARACTER = (
+    "masterpiece, best quality, anime illustration, "
+    "solo, 1boy, adult male, masculine face, "
+    "short black hair, blue eyes, fully clothed, "
+    "clean lineart, cel shading, solid white background"
 )
 
-print("Loading Stable Diffusion...")
+OUTFITS = [
+    "blue winter jacket, black shirt, black trousers",
+    "red hoodie, black cargo trousers",
+    "black suit, white shirt, black trousers",
+    "green jacket, beige shirt, brown trousers"
+]
 
-pipe = StableDiffusionControlNetPipeline.from_pretrained(
-    "runwayml/stable-diffusion-v1-5",
-    controlnet=controlnet,
-    torch_dtype=DTYPE,
-    safety_checker=None
-)
+# Threads share the latest available data through these queues
 
-# LCM handles the four step generation.
-pipe.scheduler = LCMScheduler.from_config(
-    pipe.scheduler.config
-)
-
-pipe.load_lora_weights(
-    "latent-consistency/lcm-lora-sdv1-5"
-)
-
-pipe.fuse_lora()
-
-reference_image = None
-
-if USE_REFERENCE_IMAGE:
-
-    if not os.path.isfile(REFERENCE_IMAGE_PATH):
-        raise FileNotFoundError(
-            f"Reference image missing: {REFERENCE_IMAGE_PATH}"
-        )
-
-    reference_image = Image.open(
-        REFERENCE_IMAGE_PATH
-    ).convert("RGB")
-
-    pipe.load_ip_adapter(
-        "h94/IP-Adapter",
-        subfolder="models",
-        weight_name="ip-adapter_sd15.bin"
-    )
-
-    pipe.set_ip_adapter_scale(0.5)
-
-# Turn on memory saving options supported by diffusers.
-if hasattr(pipe, "enable_vae_slicing"):
-    pipe.enable_vae_slicing()
-elif hasattr(pipe.vae, "enable_slicing"):
-    pipe.vae.enable_slicing()
-
-if hasattr(pipe, "enable_attention_slicing"):
-    pipe.enable_attention_slicing()
-
-# Move model weights between CPU and GPU to keep VRAM free.
-if USE_CPU_OFFLOAD:
-    pipe.enable_model_cpu_offload()
-else:
-    pipe.to(DEVICE)
-
-print("Loading YOLO...")
-
-yolo = YOLO("yolov8n-pose.pt")
-
-print("Models loaded.")
-
-# Keep only the latest frame in each queue.
-# Generation is slower than pose detection, so processing old frames would add lag.
 pose_queue = queue.Queue(maxsize=1)
 output_queue = queue.Queue(maxsize=1)
-
 stop_event = threading.Event()
 
+status = "Loading models..."
+generation_time = 0.0
+generated_count = 0
+
+
 def put_latest(q, item):
-    # Replace an older queued item with the latest one.
+    """Keep only the newest item in a queue."""
     try:
         q.put_nowait(item)
     except queue.Full:
@@ -152,418 +87,193 @@ def put_latest(q, item):
             pass
 
 
-# Adds padding instead of stretching or squashing the frame.
-# Stretching the webcam image would distort the pose ControlNet sees.
-def letterbox(image, size=512):
+# OpenPose layout
+# YOLO provides 17 COCO points. OpenPose needs 18, with the neck
+# placed halfway between the shoulders.
 
-    h, w = image.shape[:2]
+COCO_MAP = [
+    0, -1, 6, 8, 10, 5, 7, 9,
+    12, 14, 16, 11, 13, 15, 2, 1, 4, 3
+]
 
-    scale = min(size / w, size / h)
+PAIRS = [
+    (1, 2), (1, 5), (2, 3), (3, 4),
+    (5, 6), (6, 7), (1, 8), (8, 9),
+    (9, 10), (1, 11), (11, 12), (12, 13),
+    (1, 0), (0, 14), (14, 16),
+    (0, 15), (15, 17)
+]
 
-    new_w = int(round(w * scale))
-    new_h = int(round(h * scale))
+COLORS_RGB = [
+    (255, 0, 0), (255, 85, 0),
+    (255, 170, 0), (255, 255, 0),
+    (170, 255, 0), (85, 255, 0),
+    (0, 255, 0), (0, 255, 85),
+    (0, 255, 170), (0, 255, 255),
+    (0, 170, 255), (0, 85, 255),
+    (0, 0, 255), (85, 0, 255),
+    (170, 0, 255), (255, 0, 255),
+    (255, 0, 170), (255, 0, 85)
+]
 
-    resized = cv2.resize(
-        image,
-        (new_w, new_h)
-    )
+COLORS = [c[::-1] for c in COLORS_RGB]
 
-    canvas = np.zeros(
-        (size, size, 3),
-        dtype=np.uint8
-    )
 
-    x = (size - new_w) // 2
-    y = (size - new_h) // 2
+# Image preparation
 
-    canvas[
-        y:y + new_h,
-        x:x + new_w
-    ] = resized
+def letterbox(frame):
+    """Resize the image and centre it on a square canvas."""
+    h, w = frame.shape[:2]
+    scale = min(POSE_SIZE / w, POSE_SIZE / h)
 
+    nw = max(1, round(w * scale))
+    nh = max(1, round(h * scale))
+
+    resized = cv2.resize(frame, (nw, nh))
+    canvas = np.zeros((POSE_SIZE, POSE_SIZE, 3), np.uint8)
+
+    x = (POSE_SIZE - nw) // 2
+    y = (POSE_SIZE - nh) // 2
+
+    canvas[y:y + nh, x:x + nw] = resized
     return canvas
 
-# OpenPose uses 18 keypoints, while YOLO gives 17.
-# The neck point below is calculated from the shoulders.
 
-# OpenPose BODY_18 indexes:
-# 0 nose, 1 neck, 2 right shoulder,
-# 3 right elbow, 4 right wrist,
-# 5 left shoulder, 6 left elbow,
-# 7 left wrist, 8 right hip,
-# 9 right knee, 10 right ankle,
-# 11 left hip, 12 left knee,
-# 13 left ankle, 14 right eye,
-# 15 left eye, 16 right ear,
-# 17 left ear.
-
-COCO_TO_OPENPOSE = {
-    0: 0,
-    2: 6,
-    3: 8,
-    4: 10,
-    5: 5,
-    6: 7,
-    7: 9,
-    8: 12,
-    9: 14,
-    10: 16,
-    11: 11,
-    12: 13,
-    13: 15,
-    14: 2,
-    15: 1,
-    16: 4,
-    17: 3
-}
-
-OPENPOSE_PAIRS = [
-    (1, 2),
-    (1, 5),
-    (2, 3),
-    (3, 4),
-    (5, 6),
-    (6, 7),
-    (1, 8),
-    (8, 9),
-    (9, 10),
-    (1, 11),
-    (11, 12),
-    (12, 13),
-    (1, 0),
-    (0, 14),
-    (14, 16),
-    (0, 15),
-    (15, 17)
-]
-
-# OpenPose pose colors used by the ControlNet model.
-OPENPOSE_COLORS = [
-    (255, 0, 0),
-    (255, 85, 0),
-    (255, 170, 0),
-    (255, 255, 0),
-    (170, 255, 0),
-    (85, 255, 0),
-    (0, 255, 0),
-    (0, 255, 85),
-    (0, 255, 170),
-    (0, 255, 255),
-    (0, 170, 255),
-    (0, 85, 255),
-    (0, 0, 255),
-    (85, 0, 255),
-    (170, 0, 255),
-    (255, 0, 255),
-    (255, 0, 170),
-    (255, 0, 85)
-]
-
-def convert_to_openpose(xy, confidence):
-
-    points = np.zeros(
-        (18, 2),
-        dtype=np.float32
+def valid_points(points):
+    """Check that a keypoint is reliable and appears on the canvas."""
+    return (
+        np.isfinite(points).all(axis=1)
+        & (points[:, 2] >= CONFIDENCE)
+        & (points[:, 0] > 0)
+        & (points[:, 1] > 0)
+        & (points[:, 0] < POSE_SIZE)
+        & (points[:, 1] < POSE_SIZE)
     )
 
-    scores = np.zeros(
-        18,
-        dtype=np.float32
+
+def convert_pose(raw):
+    """Convert YOLO keypoints to the OpenPose format."""
+    points = np.zeros((18, 3), np.float32)
+
+    for i, source in enumerate(COCO_MAP):
+        if source >= 0:
+            points[i] = raw[source]
+
+    if valid_points(raw)[[5, 6]].all():
+        points[1, :2] = (raw[5, :2] + raw[6, :2]) / 2
+        points[1, 2] = min(raw[5, 2], raw[6, 2])
+
+    return points
+
+
+def smooth_pose(current, previous):
+    """Blend with the previous pose to smooth out jitter."""
+    if previous is None:
+        return current.copy()
+
+    shared = valid_points(current) & valid_points(previous)
+    result = current.copy()
+
+    result[shared, :2] = (
+        SMOOTHING * current[shared, :2]
+        + (1 - SMOOTHING) * previous[shared, :2]
     )
 
-    for openpose_idx, coco_idx in COCO_TO_OPENPOSE.items():
+    return result
 
-        points[openpose_idx] = xy[coco_idx]
-        scores[openpose_idx] = confidence[coco_idx]
 
-    # YOLO has no neck keypoint, so we use the shoulder midpoint.
-    left_shoulder = xy[5]
-    right_shoulder = xy[6]
+# Pose detection
 
-    if confidence[5] >= 0.35 and confidence[6] >= 0.35:
+def detect_body(model, frame):
+    result = model.predict(
+        frame,
+        device="cpu",
+        imgsz=YOLO_SIZE,
+        conf=0.35,
+        max_det=1,
+        verbose=False
+    )[0]
 
-        points[1] = (
-            left_shoulder + right_shoulder
-        ) / 2
+    kp = result.keypoints
 
-        scores[1] = min(
-            confidence[5],
-            confidence[6]
-        )
+    if kp is None or len(kp.data) == 0:
+        return None
 
-    return points, scores
+    raw = kp.data[0].cpu().numpy()
 
-# Draw the pose image that ControlNet uses as input.
-def draw_openpose(xy, confidence):
+    if raw.shape != (17, 3):
+        return None
 
-    points, scores = convert_to_openpose(
-        xy,
-        confidence
-    )
+    points = convert_pose(raw)
 
-    canvas = np.zeros(
-        (SIZE, SIZE, 3),
-        dtype=np.uint8
-    )
+    if valid_points(points).sum() < 5:
+        return None
 
-    valid = (
-        # Skip weak detections to avoid drawing limbs from unreliable points.
-        (scores >= 0.35)
-        & np.isfinite(points).all(axis=1)
-    )
+    return points
 
-    for idx, (a, b) in enumerate(OPENPOSE_PAIRS):
 
-        if not valid[a] or not valid[b]:
+# Drawing the skeleton
+
+def draw_pose(points, size=POSE_SIZE):
+    canvas = np.zeros((size, size, 3), np.uint8)
+
+    if points is None:
+        return canvas
+
+    valid = valid_points(points)
+    xy = points[:, :2] * size / POSE_SIZE
+
+    # Draw the joints first.
+    for i, point in enumerate(xy):
+        if valid[i]:
+            cv2.circle(
+                canvas,
+                tuple(np.rint(point).astype(int)),
+                4, COLORS[i], -1
+            )
+
+    # Then connect them with coloured limbs.
+    for i, (a, b) in enumerate(PAIRS):
+
+        if not valid[[a, b]].all():
             continue
 
-        p1 = tuple(
-            np.rint(points[a]).astype(int)
-        )
+        p1, p2 = xy[a], xy[b]
+        dx, dy = p2 - p1
+        length = math.hypot(dx, dy)
 
-        p2 = tuple(
-            np.rint(points[b]).astype(int)
-        )
-
-        # OpenCV uses BGR, but the palette is in RGB.
-        rgb = OPENPOSE_COLORS[idx]
-        bgr = rgb[::-1]
-
-        cv2.line(
-            canvas,
-            p1,
-            p2,
-            bgr,
-            4,
-            cv2.LINE_AA
-        )
-
-    for i, point in enumerate(points):
-
-        if not valid[i]:
+        if length < 1:
             continue
 
-        p = tuple(
-            np.rint(point).astype(int)
+        centre = tuple(np.rint((p1 + p2) / 2).astype(int))
+        angle = int(math.degrees(math.atan2(dy, dx)))
+
+        polygon = cv2.ellipse2Poly(
+            centre,
+            (max(1, int(length / 2)), 4),
+            angle, 0, 360, 1
         )
 
-        cv2.circle(
-            canvas,
-            p,
-            3,
-            (255, 255, 255),
-            -1,
-            cv2.LINE_AA
+        # Blend just the area occupied by the limb.
+        x, y, w, h = cv2.boundingRect(polygon)
+
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(size, x + w), min(size, y + h)
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        region = canvas[y1:y2, x1:x2]
+        overlay = region.copy()
+
+        local = polygon - np.array([x1, y1], np.int32)
+
+        cv2.fillConvexPoly(overlay, local, COLORS[i])
+
+        cv2.addWeighted(
+            region, 0.4,
+            overlay, 0.6,
+            0, dst=region
         )
 
     return canvas
-
-# Generate images on a worker thread so webcam capture can continue.
-def diffusion_worker():
-
-    generation_count = 0
-
-    while not stop_event.is_set():
-
-        try:
-            skeleton = pose_queue.get(
-                timeout=0.2
-            )
-        except queue.Empty:
-            continue
-
-        try:
-            start = time.perf_counter()
-
-            control_image = Image.fromarray(
-                cv2.cvtColor(
-                    skeleton,
-                    cv2.COLOR_BGR2RGB
-                )
-            )
-
-            if GENERATION_SIZE != SIZE:
-                control_image = control_image.resize(
-                    (GENERATION_SIZE, GENERATION_SIZE)
-                )
-
-            generator = torch.Generator(
-                device="cpu"
-            ).manual_seed(SEED)
-
-            kwargs = {
-                "prompt": PROMPT,
-                "negative_prompt": NEGATIVE_PROMPT,
-                "image": control_image,
-                "num_inference_steps": 4,
-                "guidance_scale": 1.0,
-                "controlnet_conditioning_scale": 1.0,
-                "generator": generator
-            }
-
-            if USE_REFERENCE_IMAGE:
-                kwargs["ip_adapter_image"] = reference_image
-
-            with torch.inference_mode():
-                # Gradients are unnecessary for generation and would use extra memory.
-                result = pipe(**kwargs)
-
-            ai_image = np.asarray(
-                result.images[0]
-            ).copy()
-
-            put_latest(
-                output_queue,
-                ai_image
-            )
-
-            generation_count += 1
-
-            elapsed = time.perf_counter() - start
-
-            print(
-                f"Generation {generation_count}: "
-                f"{elapsed:.2f}s "
-                f"({1 / elapsed:.2f} generated FPS)"
-            )
-
-        except Exception:
-            print("Generation failed:")
-            traceback.print_exc()
-            # Stop the webcam loop too; there is no worker left to generate images.
-            stop_event.set()
-            break
-
-# Open the webcam.
-cap = cv2.VideoCapture(
-    CAMERA_INDEX,
-    cv2.CAP_DSHOW
-)
-
-if not cap.isOpened():
-    cap.release()
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-
-if not cap.isOpened():
-    stop_event.set()
-    raise RuntimeError("Cannot open webcam.")
-
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-# Avoid showing frames that have been waiting in the camera buffer.
-cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-worker = threading.Thread(
-    target=diffusion_worker,
-    daemon=True
-)
-worker.start()
-
-print("Webcam running. Press Q to quit.")
-
-frames = 0
-fps_start = time.perf_counter()
-
-try:
-    while not stop_event.is_set():
-
-        ret, frame = cap.read()
-
-        if not ret:
-            print("Webcam frame unavailable.")
-            break
-
-        # Mirror the frame like a webcam preview.
-        frame = cv2.flip(frame, 1)
-        frame = letterbox(frame, SIZE)
-
-        results = yolo.predict(
-            frame,
-            # Leave the GPU available for image generation.
-            device="cpu",
-            imgsz=SIZE,
-            verbose=False
-        )
-
-        keypoints = results[0].keypoints
-
-        if (
-            keypoints is not None
-            and keypoints.xy is not None
-            and len(keypoints.xy) > 0
-        ):
-
-            xy = keypoints.xy[0].cpu().numpy()
-
-            if keypoints.conf is not None:
-                confidence = (
-                    keypoints.conf[0]
-                    .cpu()
-                    .numpy()
-                )
-            else:
-                confidence = np.ones(
-                    len(xy),
-                    dtype=np.float32
-                )
-
-            skeleton = draw_openpose(
-                xy,
-                confidence
-            )
-
-            put_latest(
-                pose_queue,
-                skeleton
-            )
-
-            cv2.imshow(
-                "Live Pose",
-                skeleton
-            )
-
-        else:
-            cv2.imshow(
-                "Live Pose",
-                np.zeros(
-                    (SIZE, SIZE, 3),
-                    dtype=np.uint8
-                )
-            )
-
-        try:
-            while True:
-                ai_image = output_queue.get_nowait()
-
-                cv2.imshow(
-                    "AI Vtuber",
-                    cv2.cvtColor(
-                        ai_image,
-                        cv2.COLOR_RGB2BGR
-                    )
-                )
-
-        except queue.Empty:
-            pass
-
-        # Log webcam FPS every five seconds.
-        frames += 1
-        now = time.perf_counter()
-
-        if now - fps_start >= 5:
-            webcam_fps = frames / (now - fps_start)
-            print(f"Pose detection FPS: {webcam_fps:.2f}")
-
-            frames = 0
-            fps_start = now
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-finally:
-    stop_event.set()
-    cap.release()
-    cv2.destroyAllWindows()
-    worker.join(timeout=2)
-
-    print("Program stopped.")
