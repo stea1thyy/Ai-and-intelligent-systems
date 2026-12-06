@@ -277,3 +277,222 @@ def draw_pose(points, size=POSE_SIZE):
         )
 
     return canvas
+
+# Check whether the pose has moved enough to need a new image
+
+def pose_changed(current, previous):
+    """Return True when it is worth generating again."""
+    if previous is None:
+        return True
+
+    valid = valid_points(current)
+    old_valid = valid_points(previous)
+
+    if not np.array_equal(valid, old_valid):
+        return True
+
+    if not valid.any():
+        return False
+
+    movement = np.linalg.norm(
+        current[valid, :2] - previous[valid, :2],
+        axis=1
+    )
+
+    return (
+        movement.mean() >= MOVEMENT_THRESHOLD
+        or movement.max() >= 8
+    )
+
+
+# Prompt and outfit handling
+
+def make_prompt(points, outfit):
+    valid = valid_points(points)
+
+    if valid[10] and valid[13]:
+        framing = "full body, entire character visible"
+    elif valid[8] or valid[11]:
+        framing = "upper body, waist up"
+    else:
+        framing = "upper body portrait"
+
+    return f"{CHARACTER}, {OUTFITS[outfit]}, {framing}"
+
+
+# Set up the image generation pipeline
+
+def load_pipeline():
+    global status
+
+    status = "Loading T2I-Adapter..."
+    print(status)
+
+    adapter = T2IAdapter.from_pretrained(
+        POSE_ADAPTER,
+        torch_dtype=DTYPE
+    )
+
+    status = "Loading anime model..."
+    print(status)
+
+    pipe = StableDiffusionAdapterPipeline.from_pretrained(
+        BASE_MODEL,
+        adapter=adapter,
+        torch_dtype=DTYPE,
+        safety_checker=None,
+        requires_safety_checker=False
+    )
+
+    # We use a temporary standard pipeline to load and merge the LoRA.
+    # The model weights are shared, so this does not duplicate them.
+    lora_pipe = StableDiffusionPipeline.from_pipe(
+        pipe,
+        torch_dtype=DTYPE
+    )
+
+    status = "Loading single-step Hyper-SD..."
+    print(status)
+
+    lora_pipe.load_lora_weights(
+        HYPER_MODEL,
+        weight_name=HYPER_WEIGHT
+    )
+
+    pipe.scheduler = TCDScheduler.from_config(
+        pipe.scheduler.config
+    )
+
+    # Fold the LoRA weights into the main model.
+    lora_pipe.fuse_lora()
+    lora_pipe.unload_lora_weights()
+
+    pipe.unet = lora_pipe.unet
+    pipe.text_encoder = lora_pipe.text_encoder
+
+    del lora_pipe
+
+    status = "Loading TAESD decoder..."
+    print(status)
+
+    pipe.vae = AutoencoderTiny.from_pretrained(
+        TINY_VAE,
+        torch_dtype=DTYPE
+    )
+
+    # Use channels-last memory layout for the convolutional layers.
+    for model in (pipe.unet, pipe.vae, pipe.adapter):
+        model.eval()
+        model.to(memory_format=torch.channels_last)
+
+    gc.collect()
+
+    free_vram = torch.cuda.mem_get_info()[0] / 1024**3
+    offloaded = free_vram < 4.8
+
+    # Keep the models on the GPU if there is enough room.
+    if not offloaded:
+        try:
+            pipe.to(DEVICE)
+        except torch.cuda.OutOfMemoryError:
+            offloaded = True
+
+    if offloaded:
+        pipe.to("cpu")
+        gc.collect()
+        torch.cuda.empty_cache()
+        pipe.enable_model_cpu_offload()
+
+        print("Memory mode: CPU offload")
+    else:
+        print("Memory mode: GPU resident")
+
+    pipe.set_progress_bar_config(disable=True)
+
+    status = "Ready"
+    print("All models loaded successfully.")
+
+    return pipe, offloaded
+
+
+# Image generation
+
+@torch.inference_mode()
+def generate(pipe, points, outfit, size, cache, offloaded):
+
+    prompt = make_prompt(points, outfit)
+
+    # Save text embeddings so repeated outfits do not have to run CLIP again.
+    if prompt not in cache:
+
+        positive, _ = pipe.encode_prompt(
+            prompt=prompt,
+            device=torch.device(DEVICE),
+            num_images_per_prompt=1,
+            do_classifier_free_guidance=False
+        )
+
+        target = "cpu" if offloaded else DEVICE
+        cache[prompt] = positive.detach().to(target)
+
+    positive = cache[prompt]
+
+    # Convert the skeleton straight into a GPU tensor.
+    skeleton = draw_pose(points, size)
+    rgb = cv2.cvtColor(skeleton, cv2.COLOR_BGR2RGB)
+
+    control = (
+        torch.from_numpy(rgb)
+        .permute(2, 0, 1)
+        .unsqueeze(0)
+        .to(device=DEVICE, dtype=DTYPE)
+        .div_(255.0)
+        .contiguous(memory_format=torch.channels_last)
+    )
+
+    # Reusing the seed for the initial noise helps keep the character consistent.
+    generator = torch.Generator(
+        device=DEVICE
+    ).manual_seed(SEED)
+
+    result = pipe(
+        prompt_embeds=positive,
+        image=control,
+        height=size,
+        width=size,
+        num_inference_steps=STEPS,
+        guidance_scale=GUIDANCE,
+        adapter_conditioning_scale=ADAPTER_STRENGTH,
+        generator=generator,
+        eta=1.0,
+        output_type="np" if offloaded else "latent"
+    )
+
+    if offloaded:
+        # Use normal image decoding when CPU offloading is active.
+        image = (
+            np.clip(result.images[0], 0, 1) * 255
+        ).astype(np.uint8)
+
+    else:
+        # Decode the latent result directly on the GPU.
+        latents = result.images / pipe.vae.config.scaling_factor
+
+        decoded = pipe.vae.decode(
+            latents,
+            return_dict=False
+        )[0]
+
+        # Move the result back to 8-bit form before transferring it to the CPU.
+        image = (
+            (decoded[0] / 2 + 0.5)
+            .clamp(0, 1)
+            .mul(255)
+            .to(torch.uint8)
+            .permute(1, 2, 0)
+            .contiguous()
+            .cpu()
+            .numpy()
+        )
+
+    return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
