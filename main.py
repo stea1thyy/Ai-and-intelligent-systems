@@ -21,7 +21,7 @@ from ultralytics import YOLO
 
 SIZE = 384
 POSE_SIZE = 512
-YOLO_SIZE = 416
+YOLO_SIZE = 512
 
 STEPS = 1
 GUIDANCE = 0.0
@@ -32,10 +32,19 @@ SEED = 12345
 CONFIDENCE = 0.25
 SMOOTHING = 0.65
 MOVEMENT_THRESHOLD = 2.5
+HOLD_TIME = 0.25
+ARM_CONFIDENCE = 0.1
+ARM_HOLD_TIME = 0.8
+FACE_CONFIDENCE = 0.4
 ADAPTER_STRENGTH = 1.0
 
 DEVICE = "cuda"
 DTYPE = torch.float16
+
+YOLO_DEVICE = 0  # 0 = gpu, "cpu" = processor
+MIN_FREE_VRAM = 4.3
+
+YOLO_MODEL = "yolov8s-pose.pt"
 
 BASE_MODEL = "KBlueLeaf/kohaku-v2.1"
 POSE_ADAPTER = "TencentARC/t2iadapter_openpose_sd14v1"
@@ -50,6 +59,7 @@ CHARACTER = (
     "masterpiece, best quality, anime illustration, "
     "solo, 1boy, adult male, masculine face, "
     "short black hair, blue eyes, fully clothed, "
+    "detailed hands, five fingers, "
     "clean lineart, cel shading, solid white background"
 )
 
@@ -69,6 +79,7 @@ stop_event = threading.Event()
 status = "Loading models..."
 generation_time = 0.0
 generated_count = 0
+yolo_stream = None
 
 
 def put_latest(q, item):
@@ -118,6 +129,17 @@ COLORS_RGB = [
 
 COLORS = [c[::-1] for c in COLORS_RGB]
 
+# elbows and wrists get covered by the body a lot, so they get a
+# lower confidence bar and are held for longer when they drop out
+ARM_JOINTS = [3, 4, 6, 7]
+ARM_PARENT = {3: 2, 4: 3, 6: 5, 7: 6}
+
+JOINT_CONF = np.full(18, CONFIDENCE, np.float32)
+JOINT_CONF[ARM_JOINTS] = ARM_CONFIDENCE
+
+JOINT_HOLD = np.full(18, HOLD_TIME, np.float32)
+JOINT_HOLD[ARM_JOINTS] = ARM_HOLD_TIME
+
 
 # Image preparation
 
@@ -139,11 +161,11 @@ def letterbox(frame):
     return canvas
 
 
-def valid_points(points):
+def valid_points(points, threshold=JOINT_CONF):
     """Check that a keypoint is reliable and appears on the canvas."""
     return (
         np.isfinite(points).all(axis=1)
-        & (points[:, 2] >= CONFIDENCE)
+        & (points[:, 2] >= threshold)
         & (points[:, 0] > 0)
         & (points[:, 1] > 0)
         & (points[:, 0] < POSE_SIZE)
@@ -159,19 +181,60 @@ def convert_pose(raw):
         if source >= 0:
             points[i] = raw[source]
 
-    if valid_points(raw)[[5, 6]].all():
+    if valid_points(raw, CONFIDENCE)[[5, 6]].all():
         points[1, :2] = (raw[5, :2] + raw[6, :2]) / 2
         points[1, 2] = min(raw[5, 2], raw[6, 2])
 
     return points
 
 
-def smooth_pose(current, previous):
-    """Blend with the previous pose to smooth out jitter."""
+def reject_noise(points, previous):
+    """Drop weak elbow/wrist guesses that jump around or sit on the face."""
+    ok = valid_points(points)
+
     if previous is None:
+        was_ok = np.zeros(18, bool)
+    else:
+        was_ok = valid_points(previous)
+
+    scale = 100.0
+
+    if ok[[2, 5]].all():
+        scale = max(np.linalg.norm(points[2, :2] - points[5, :2]), 40.0)
+
+    for j in ARM_JOINTS:
+        if not ok[j]:
+            continue
+
+        conf = points[j, 2]
+
+        # a weak guess only counts if the joint was already there
+        if conf < CONFIDENCE:
+            if not was_ok[j] or np.linalg.norm(
+                points[j, :2] - previous[j, :2]
+            ) > scale:
+                points[j, 2] = 0
+                continue
+
+        # a wrist on top of the face is usually wrong unless it's sure
+        if j in (4, 7) and ok[0] and conf < FACE_CONFIDENCE:
+            if np.linalg.norm(points[j, :2] - points[0, :2]) < 0.8 * scale:
+                points[j, 2] = 0
+
+    return points
+
+
+def smooth_pose(current, previous, age, dt):
+    """Blend with the previous pose to smooth out jitter.
+    A joint that drops out for a moment stays where it was."""
+    if previous is None:
+        age[:] = 0
         return current.copy()
 
-    shared = valid_points(current) & valid_points(previous)
+    now_ok = valid_points(current)
+    was_ok = valid_points(previous)
+
+    shared = now_ok & was_ok
     result = current.copy()
 
     result[shared, :2] = (
@@ -179,27 +242,50 @@ def smooth_pose(current, previous):
         + (1 - SMOOTHING) * previous[shared, :2]
     )
 
+    # lost this frame, hold the old spot until the hold runs out
+    age[now_ok] = 0
+
+    lost = was_ok & ~now_ok
+    age[lost] += dt
+
+    keep = lost & (age <= JOINT_HOLD)
+    result[keep] = previous[keep]
+
+    # a held elbow or wrist moves with its parent so the arm doesn't freeze
+    ok = valid_points(result)
+
+    for j in ARM_JOINTS:
+        p = ARM_PARENT[j]
+
+        if keep[j] and was_ok[p] and ok[p]:
+            result[j, :2] = (
+                previous[j, :2] + result[p, :2] - previous[p, :2]
+            )
+
     return result
 
 
 # Pose detection
 
 def detect_body(model, frame):
-    result = model.predict(
-        frame,
-        device="cpu",
-        imgsz=YOLO_SIZE,
-        conf=0.35,
-        max_det=1,
-        verbose=False
-    )[0]
+    # own stream so this doesn't wait behind the diffusion kernels
+    with torch.cuda.stream(yolo_stream):
+        result = model.predict(
+            frame,
+            device=YOLO_DEVICE,
+            half=YOLO_DEVICE != "cpu",
+            imgsz=YOLO_SIZE,
+            conf=0.35,
+            max_det=1,
+            verbose=False
+        )[0]
 
-    kp = result.keypoints
+        kp = result.keypoints
 
-    if kp is None or len(kp.data) == 0:
-        return None
+        if kp is None or len(kp.data) == 0:
+            return None
 
-    raw = kp.data[0].cpu().numpy()
+        raw = kp.data[0].cpu().numpy()
 
     if raw.shape != (17, 3):
         return None
@@ -214,6 +300,7 @@ def detect_body(model, frame):
 
 # Drawing the skeleton
 
+
 def draw_pose(points, size=POSE_SIZE):
     canvas = np.zeros((size, size, 3), np.uint8)
 
@@ -221,62 +308,63 @@ def draw_pose(points, size=POSE_SIZE):
         return canvas
 
     valid = valid_points(points)
-    xy = points[:, :2] * size / POSE_SIZE
 
-    # Draw the joints first.
+    if valid.sum() < 5:
+        return canvas
+
+    # Get the bounding box of detected joints.
+    xy = points[:, :2].copy()
+    detected = xy[valid]
+
+    min_xy = detected.min(axis=0)
+    max_xy = detected.max(axis=0)
+
+    # Calculate a scale that fits the pose inside 80% of the canvas.
+    extent = np.maximum(max_xy - min_xy, 1)
+
+    scale = min(
+        (size * 0.8) / extent[0],
+        (size * 0.8) / extent[1]
+    )
+
+    # Centre the detected pose.
+    centre = (min_xy + max_xy) / 2
+
+    xy = (xy - centre) * scale + size / 2
+
+    # Draw limbs first.
+    for i, (a, b) in enumerate(PAIRS):
+        if not valid[[a, b]].all():
+            continue
+
+        p1, p2 = xy[a], xy[b]
+
+        p1 = tuple(np.rint(p1).astype(int))
+        p2 = tuple(np.rint(p2).astype(int))
+
+        cv2.line(
+            canvas,
+            p1,
+            p2,
+            COLORS[i],
+            6,
+            cv2.LINE_AA
+        )
+
+    # Draw joints on top.
     for i, point in enumerate(xy):
         if valid[i]:
             cv2.circle(
                 canvas,
                 tuple(np.rint(point).astype(int)),
-                4, COLORS[i], -1
+                5,
+                COLORS[i],
+                -1,
+                cv2.LINE_AA
             )
 
-    # Then connect them with coloured limbs.
-    for i, (a, b) in enumerate(PAIRS):
-
-        if not valid[[a, b]].all():
-            continue
-
-        p1, p2 = xy[a], xy[b]
-        dx, dy = p2 - p1
-        length = math.hypot(dx, dy)
-
-        if length < 1:
-            continue
-
-        centre = tuple(np.rint((p1 + p2) / 2).astype(int))
-        angle = int(math.degrees(math.atan2(dy, dx)))
-
-        polygon = cv2.ellipse2Poly(
-            centre,
-            (max(1, int(length / 2)), 4),
-            angle, 0, 360, 1
-        )
-
-        # Blend just the area occupied by the limb.
-        x, y, w, h = cv2.boundingRect(polygon)
-
-        x1, y1 = max(0, x), max(0, y)
-        x2, y2 = min(size, x + w), min(size, y + h)
-
-        if x2 <= x1 or y2 <= y1:
-            continue
-
-        region = canvas[y1:y2, x1:x2]
-        overlay = region.copy()
-
-        local = polygon - np.array([x1, y1], np.int32)
-
-        cv2.fillConvexPoly(overlay, local, COLORS[i])
-
-        cv2.addWeighted(
-            region, 0.4,
-            overlay, 0.6,
-            0, dst=region
-        )
-
     return canvas
+
 
 # Check whether the pose has moved enough to need a new image
 
@@ -388,7 +476,7 @@ def load_pipeline():
     gc.collect()
 
     free_vram = torch.cuda.mem_get_info()[0] / 1024**3
-    offloaded = free_vram < 4.8
+    offloaded = free_vram < MIN_FREE_VRAM
 
     # Keep the models on the GPU if there is enough room.
     if not offloaded:
@@ -496,3 +584,398 @@ def generate(pipe, points, outfit, size, cache, offloaded):
         )
 
     return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+# Generation runs separately so pose tracking stays responsive
+
+def diffusion_worker():
+    global status, generation_time, generated_count
+
+    size = SIZE
+    cache = {}
+
+    previous = None
+    previous_session = None
+    last_log = 0.0
+
+    try:
+        pipe, offloaded = load_pipeline()
+
+        while not stop_event.is_set():
+
+            try:
+                points, outfit, timestamp, session = (
+                    pose_queue.get(timeout=0.2)
+                )
+            except queue.Empty:
+                continue
+
+            # A nearly identical pose does not need another image.
+            if (
+                session == previous_session
+                and not pose_changed(points, previous)
+            ):
+                continue
+
+            while not stop_event.is_set():
+
+                start = time.perf_counter()
+                status = "Generating..."
+                failed = False
+
+                try:
+                    image = generate(
+                        pipe, points, outfit,
+                        size, cache, offloaded
+                    )
+
+                except torch.cuda.OutOfMemoryError:
+                    failed = True
+
+                # Try to recover from a VRAM shortage.
+                if failed:
+                    print("VRAM limit reached. Recovering...")
+
+                    cache.clear()
+
+                    if offloaded:
+                        pipe.maybe_free_model_hooks()
+
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+                    if size > 320:
+                        size = 320
+
+                    elif size > 256:
+                        size = 256
+
+                    elif not offloaded:
+                        pipe.to("cpu")
+
+                        gc.collect()
+                        torch.cuda.empty_cache()
+
+                        pipe.enable_model_cpu_offload()
+                        offloaded = True
+
+                    else:
+                        raise RuntimeError("Insufficient VRAM.")
+
+                    print("Resolution:", size)
+
+                    # Reuse the newest pose for the retry.
+                    try:
+                        points, outfit, timestamp, session = (
+                            pose_queue.get_nowait()
+                        )
+                    except queue.Empty:
+                        pass
+
+                    continue
+
+                generation_time = time.perf_counter() - start
+                generated_count += 1
+
+                previous = points.copy()
+                previous_session = session
+
+                put_latest(output_queue, (image, session))
+
+                now = time.perf_counter()
+
+                # Avoid flooding the terminal with generation logs.
+                if now - last_log >= 1:
+
+                    print(
+                        f"Generation: {generation_time * 1000:.0f}ms | "
+                        f"Inference: {1 / generation_time:.1f} FPS | "
+                        f"Latency: {(now - timestamp) * 1000:.0f}ms | "
+                        f"{size}x{size}"
+                    )
+
+                    last_log = now
+
+                status = "Ready"
+                break
+
+    except Exception as error:
+        status = f"AI error: {type(error).__name__}"
+        traceback.print_exc()
+
+
+# Main app loop
+
+def main():
+    global yolo_stream
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA-enabled PyTorch required.")
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+    torch.set_num_threads(4)
+    cv2.setNumThreads(1)
+
+    print("=" * 45)
+    print("POSE PAINTER")
+    print("GPU:", torch.cuda.get_device_name(0))
+    print("Resolution:", SIZE)
+    print("Diffusion steps:", STEPS)
+    print("Mode: Single-step Hyper-SD")
+    print("=" * 45)
+
+    if YOLO_DEVICE != "cpu":
+        yolo_stream = torch.cuda.Stream()
+
+    # Start YOLO before loading the heavier diffusion model.
+    yolo = YOLO(YOLO_MODEL)
+
+    dummy = np.zeros(
+        (POSE_SIZE, POSE_SIZE, 3),
+        np.uint8
+    )
+
+    detect_body(yolo, dummy)
+
+    # Open the webcam
+    cap = cv2.VideoCapture(
+        CAMERA_INDEX,
+        cv2.CAP_DSHOW
+    )
+
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(CAMERA_INDEX)
+
+    if not cap.isOpened():
+        cap.release()
+        raise RuntimeError("Cannot open webcam.")
+
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    window = "Pose Painter"
+
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window, POSE_SIZE * 2, POSE_SIZE)
+
+    skeleton = np.zeros(
+        (POSE_SIZE, POSE_SIZE, 3),
+        np.uint8
+    )
+
+    latest_ai = np.full_like(skeleton, 255)
+
+    # Let image generation run independently from pose tracking.
+    worker = threading.Thread(
+        target=diffusion_worker,
+        daemon=True
+    )
+
+    worker.start()
+
+    previous = None
+    age = np.zeros(18, np.float32)
+    outfit = 0
+    session = 0
+
+    gesture_start = None
+    gesture_triggered = False
+    last_seen = 0.0
+
+    pose_frames = 0
+    ai_frames = 0
+    pose_fps = 0.0
+    ai_fps = 0.0
+    fps_start = time.perf_counter()
+
+    print("Raise both hands to change the outfit.")
+    print("N = next outfit | Q = quit")
+
+    try:
+        while not stop_event.is_set():
+
+            ret, frame = cap.read()
+
+            if not ret:
+                break
+
+            timestamp = time.perf_counter()
+
+            frame = letterbox(cv2.flip(frame, 1))
+            points = detect_body(yolo, frame)
+
+            now = time.perf_counter()
+
+            if points is not None:
+
+                points = reject_noise(points, previous)
+                points = smooth_pose(points, previous, age, now - last_seen)
+
+                previous = points.copy()
+                last_seen = now
+
+                skeleton = draw_pose(points)
+
+                # Check whether both hands are raised.
+                valid = valid_points(points)
+
+                raised = (
+                    valid[[2, 4, 5, 7]].all()
+                    and points[4, 1] < points[2, 1] - 15
+                    and points[7, 1] < points[5, 1] - 15
+                )
+
+                # Keep it held for 0.8 seconds before switching.
+                if raised:
+
+                    if gesture_start is None:
+                        gesture_start = now
+
+                    if (
+                        now - gesture_start >= 0.8
+                        and not gesture_triggered
+                    ):
+                        outfit = (outfit + 1) % len(OUTFITS)
+                        session += 1
+                        gesture_triggered = True
+
+                        print("Outfit:", OUTFITS[outfit])
+
+                else:
+                    gesture_start = None
+                    gesture_triggered = False
+
+                # Give the worker the newest pose.
+                put_latest(
+                    pose_queue,
+                    (points.copy(), outfit, timestamp, session)
+                )
+
+            else:
+                gesture_start = None
+
+                # Reset tracking after the person has been gone briefly.
+                if now - last_seen > 0.5:
+
+                    if previous is not None:
+                        session += 1
+
+                        try:
+                            pose_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+
+                    previous = None
+                    gesture_triggered = False
+                    skeleton.fill(0)
+
+            # Pick up the newest generated image.
+            try:
+                image, image_session = output_queue.get_nowait()
+
+                if image_session == session and previous is not None:
+
+                    latest_ai = cv2.resize(
+                        image,
+                        (POSE_SIZE, POSE_SIZE),
+                        interpolation=cv2.INTER_CUBIC
+                    )
+
+                    ai_frames += 1
+
+            except queue.Empty:
+                pass
+
+            # Keep track of pose and display FPS.
+            pose_frames += 1
+            elapsed = time.perf_counter() - fps_start
+
+            if elapsed >= 2:
+
+                pose_fps = pose_frames / elapsed
+                ai_fps = ai_frames / elapsed
+
+                print(
+                    f"Tracking: {pose_fps:.1f} FPS | "
+                    f"Displayed AI: {ai_fps:.1f} FPS"
+                )
+
+                pose_frames = 0
+                ai_frames = 0
+
+                fps_start = time.perf_counter()
+
+            # Show the pose and generated character side by side.
+            combined = np.hstack((skeleton, latest_ai))
+
+            cv2.putText(
+                combined,
+                f"POSE: {pose_fps:.1f} FPS",
+                (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5, (0, 255, 0), 1
+            )
+
+            label = (
+                f"AI: {ai_fps:.1f} FPS | "
+                f"{generation_time * 1000:.0f}ms"
+                if generated_count else status
+            )
+
+            if "error" in status.lower():
+                label = status
+
+            cv2.putText(
+                combined,
+                label,
+                (POSE_SIZE + 10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5, (0, 0, 0), 1
+            )
+
+            cv2.imshow(window, combined)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key in (ord("q"), 27):
+                break
+
+            # Let the player switch outfits manually.
+            if key == ord("n"):
+                outfit = (outfit + 1) % len(OUTFITS)
+                session += 1
+
+                print("Outfit:", OUTFITS[outfit])
+
+            try:
+                if cv2.getWindowProperty(
+                    window, cv2.WND_PROP_VISIBLE
+                ) < 1:
+                    break
+            except cv2.error:
+                break
+
+    except KeyboardInterrupt:
+        pass
+
+    finally:
+        stop_event.set()
+
+        cap.release()
+        cv2.destroyAllWindows()
+
+        # don't hang here if the models are still loading
+        worker.join(timeout=5)
+
+        print("Program stopped.")
+        print("Generated images:", generated_count)
+
+
+if __name__ == "__main__":
+    main()
