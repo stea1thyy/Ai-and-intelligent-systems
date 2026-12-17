@@ -35,9 +35,11 @@ python -m venv venv
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
+Make sure PyTorch is installed with CUDA support for GPU acceleration.
 
 ## Running
 
+The models should download automatically the first time you launch it.
 ```powershell
 python main.py
 ```
@@ -52,7 +54,7 @@ The models should download automatically the first time you launch it.
 
 ## Models Used
 
-- YOLOv8n-Pose
+- YOLOv8s-Pose
 - KBlueLeaf/kohaku-v2.1
 - TencentARC/t2iadapter_openpose_sd14v1
 - ByteDance/Hyper-SD
